@@ -1160,6 +1160,58 @@ mod tests {
     }
 
     #[test]
+    fn tab_lifecycle_err_failed_recovery_escalates_and_caps_loops() {
+        use crate::browser::{NavFailureRecovery, ReloadAction, TabLifecycleTracker};
+
+        let mut lc = TabLifecycleTracker::default();
+        let url = format!("{}://{}{}", "https", "canary.hyperbeam.com", "/r/room123");
+
+        // Stage 1: first client-side ERR_FAILED triggers cache/SW-bypassing hard reload.
+        assert_eq!(
+            lc.on_navigation_completed("t1", 5, false, true, &url),
+            NavFailureRecovery::BypassCacheReload
+        );
+
+        // Stage 2: second consecutive ERR_FAILED on same URL escalates to fresh WebView recreation.
+        assert_eq!(
+            lc.on_navigation_completed("t1", 5, false, true, &url),
+            NavFailureRecovery::RecreateWebview
+        );
+
+        // Anti-loop cap: third failure within cooldown stops auto-recovery cleanly.
+        assert_eq!(
+            lc.on_navigation_completed("t1", 6, false, true, &url),
+            NavFailureRecovery::None
+        );
+
+        // Manual reload while sitting on a failed error page recreates immediately.
+        assert_eq!(
+            lc.plan_reload("t1", Some(6), false, false, true),
+            ReloadAction::RecreateImmediately
+        );
+
+        // Successful navigation resets failure & recovery state.
+        assert_eq!(
+            lc.on_navigation_completed("t1", 7, true, false, &url),
+            NavFailureRecovery::None
+        );
+        assert!(matches!(
+            lc.plan_reload("t1", Some(7), false, false, true),
+            ReloadAction::ReloadWithWatchdog { .. }
+        ));
+
+        // Non-ERR_FAILED errors (e.g. DNS / 404) do not auto-recover, but manual reload recreates cleanly.
+        assert_eq!(
+            lc.on_navigation_completed("t2", 10, false, false, &url),
+            NavFailureRecovery::None
+        );
+        assert_eq!(
+            lc.plan_reload("t2", Some(10), false, false, true),
+            ReloadAction::RecreateImmediately
+        );
+    }
+
+    #[test]
     fn tab_lifecycle_gpu_reset_flags_background_tabs_only() {
         use crate::browser::TabLifecycleTracker;
 

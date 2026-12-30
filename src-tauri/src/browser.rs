@@ -689,13 +689,32 @@ pub enum ReloadAction {
     RecreateImmediately,
 }
 
-/// Tracks per-tab reload watchdogs and background GPU-reset repaint flags so dead,
-/// suspended, or silently-frozen WebView2 controllers always recover reliably.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavFailureRecovery {
+    /// Do not auto-recover (navigation succeeded, non-recoverable error, or cooldown cap reached).
+    None,
+    /// Stage 1: bypass Service Worker + HTTP cache in-place via CDP `Page.reload(ignoreCache=true)`.
+    BypassCacheReload,
+    /// Stage 2: tear down and recreate the tab's WebView2 cleanly at its current URL.
+    RecreateWebview,
+}
+
+#[derive(Debug, Clone)]
+struct FailedNavRecoveryState {
+    url: String,
+    stage: u8,
+    updated_at: std::time::Instant,
+}
+
+/// Tracks per-tab reload watchdogs, ERR_FAILED auto-recovery, and background GPU-reset repaint flags
+/// so dead, suspended, Service-Worker-stuck, or silently-frozen WebView2 controllers recover reliably.
 #[derive(Debug, Default)]
 pub struct TabLifecycleTracker {
     next_attempt_id: u64,
     pending_reloads: HashMap<String, PendingReloadAttempt>,
     needs_repaint_after_gpu_reset: HashSet<String>,
+    failed_nav_tabs: HashMap<String, u64>,
+    nav_recovery: HashMap<String, FailedNavRecoveryState>,
 }
 
 impl TabLifecycleTracker {
@@ -707,11 +726,20 @@ impl TabLifecycleTracker {
         is_sleeping: bool,
         has_live_webview: bool,
     ) -> ReloadAction {
+        self.nav_recovery.remove(tab_id);
         let Some(gen) = wv_gen else {
             self.pending_reloads.remove(tab_id);
+            self.failed_nav_tabs.remove(tab_id);
             return ReloadAction::RecreateImmediately;
         };
         if is_crashed || is_sleeping || !has_live_webview {
+            self.pending_reloads.remove(tab_id);
+            self.failed_nav_tabs.remove(tab_id);
+            return ReloadAction::RecreateImmediately;
+        }
+        // If this WebView generation is sitting on a failed navigation error page (e.g. ERR_FAILED),
+        // pressing Refresh immediately recreates the WebView cleanly instead of retrying a stuck Reload().
+        if self.failed_nav_tabs.remove(tab_id) == Some(gen) {
             self.pending_reloads.remove(tab_id);
             return ReloadAction::RecreateImmediately;
         }
@@ -734,6 +762,53 @@ impl TabLifecycleTracker {
             },
         );
         ReloadAction::ReloadWithWatchdog { attempt_id }
+    }
+
+    pub fn on_navigation_completed(
+        &mut self,
+        tab_id: &str,
+        wv_gen: u64,
+        is_success: bool,
+        is_client_err_failed: bool,
+        url: &str,
+    ) -> NavFailureRecovery {
+        if is_success {
+            self.failed_nav_tabs.remove(tab_id);
+            self.nav_recovery.remove(tab_id);
+            return NavFailureRecovery::None;
+        }
+
+        self.failed_nav_tabs.insert(tab_id.to_string(), wv_gen);
+
+        if !is_client_err_failed {
+            return NavFailureRecovery::None;
+        }
+        let norm = norm_history_url(url.trim()).to_string();
+        if norm.is_empty() {
+            return NavFailureRecovery::None;
+        }
+
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.nav_recovery.get_mut(tab_id) {
+            if prev.url == norm && prev.updated_at.elapsed().as_secs() < 15 {
+                if prev.stage == 1 {
+                    prev.stage = 2;
+                    prev.updated_at = now;
+                    return NavFailureRecovery::RecreateWebview;
+                }
+                return NavFailureRecovery::None;
+            }
+        }
+
+        self.nav_recovery.insert(
+            tab_id.to_string(),
+            FailedNavRecoveryState {
+                url: norm,
+                stage: 1,
+                updated_at: now,
+            },
+        );
+        NavFailureRecovery::BypassCacheReload
     }
 
     pub fn mark_load_progress(&mut self, tab_id: &str, wv_gen: u64) {
@@ -799,6 +874,8 @@ impl TabLifecycleTracker {
     pub fn remove_tab(&mut self, tab_id: &str) {
         self.pending_reloads.remove(tab_id);
         self.needs_repaint_after_gpu_reset.remove(tab_id);
+        self.failed_nav_tabs.remove(tab_id);
+        self.nav_recovery.remove(tab_id);
     }
 }
 
@@ -1878,8 +1955,10 @@ pub fn ensure_tab_webview(
                     if let Ok(mut tabs) = pl_state.tabs.write() {
                         if let Some(t) = tabs.iter_mut().find(|t| t.id == pl_tid) {
                             t.is_loading = true;
-                            t.url = url_str.clone();
-                            t.favicon = omnibox::favicon_url_for(&url_str);
+                            if is_allowed_web_navigation_url(&url_str) && !url_str.eq_ignore_ascii_case("about:blank") {
+                                t.url = url_str.clone();
+                                t.favicon = omnibox::favicon_url_for(&url_str);
+                            }
                             t.blocked_count = 0;
                             t.ext_blocked_count = 0;
                         }
@@ -1899,8 +1978,10 @@ pub fn ensure_tab_webview(
                     if let Ok(mut tabs) = pl_state.tabs.write() {
                         if let Some(t) = tabs.iter_mut().find(|t| t.id == pl_tid) {
                             t.is_loading = false;
-                            t.url = url_str.clone();
-                            t.favicon = omnibox::favicon_url_for(&url_str);
+                            if is_allowed_web_navigation_url(&url_str) && !url_str.eq_ignore_ascii_case("about:blank") {
+                                t.url = url_str.clone();
+                                t.favicon = omnibox::favicon_url_for(&url_str);
+                            }
                             if t.title.is_empty() || t.title == "New Tab" {
                                 t.title = extract_host(&url_str).unwrap_or_else(|| url_str.clone());
                             }
@@ -2460,6 +2541,7 @@ pub fn ensure_tab_webview(
         incognito,
     );
     attach_native_process_failed_hooks(&wv, app.clone(), state.clone(), tab_id.to_string(), wv_gen);
+    attach_native_navigation_error_hooks(&wv, app.clone(), state.clone(), tab_id.to_string(), wv_gen);
     if !incognito {
         sync_native_ubol_on_webview(&wv, app.clone(), state.clone(), false, false, None);
     }
@@ -6692,6 +6774,205 @@ fn attach_native_history_hooks(
             ));
             let mut history_tok: i64 = 0;
             let _ = core_wv.add_HistoryChanged(&history_handler, &mut history_tok);
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_native_navigation_error_hooks(
+    _wv: &tauri::Webview,
+    _app: AppHandle,
+    _state: Arc<AppState>,
+    _tab_id: String,
+    _wv_gen: u64,
+) {
+}
+
+#[cfg(target_os = "windows")]
+fn attach_native_navigation_error_hooks(
+    wv: &tauri::Webview,
+    app: AppHandle,
+    state: Arc<AppState>,
+    tab_id: String,
+    wv_gen: u64,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2NavigationCompletedEventArgs,
+        ICoreWebView2NavigationCompletedEventArgs2,
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
+    };
+    use webview2_com::{
+        take_pwstr, CallDevToolsProtocolMethodCompletedHandler, NavigationCompletedEventHandler,
+    };
+    use windows_core::{Interface, PCWSTR, PWSTR};
+
+    let _ = wv.with_webview(move |platform_wv| {
+        unsafe {
+            let Ok(core_wv) = platform_wv.controller().CoreWebView2() else {
+                return;
+            };
+            let app_c = app.clone();
+            let state_c = state.clone();
+            let tid_c = tab_id.clone();
+            let handler = NavigationCompletedEventHandler::create(Box::new(
+                move |sender_opt: Option<ICoreWebView2>,
+                      args_opt: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+                    let is_current_gen = state_c
+                        .tab_wv_gen
+                        .read()
+                        .ok()
+                        .and_then(|m| m.get(&tid_c).copied())
+                        == Some(wv_gen);
+                    if !is_current_gen {
+                        return Ok(());
+                    }
+
+                    let Some(args) = args_opt else {
+                        return Ok(());
+                    };
+                    let mut is_success_b = Default::default();
+                    let mut status = Default::default();
+                    let mut http_status: i32 = 0;
+                    unsafe {
+                        let _ = args.IsSuccess(&mut is_success_b);
+                        let _ = args.WebErrorStatus(&mut status);
+                        if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                            let _ = args2.HttpStatusCode(&mut http_status);
+                        }
+                    }
+                    let is_success = is_success_b.as_bool();
+
+                    // Ignore benign user-canceled / superseded navigations.
+                    if !is_success && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                        return Ok(());
+                    }
+
+                    let mut source_url = String::new();
+                    if let Some(sender) = sender_opt {
+                        unsafe {
+                            let mut uri_ptr = PWSTR::null();
+                            if sender.Source(&mut uri_ptr).is_ok() && !uri_ptr.is_null() {
+                                source_url = take_pwstr(uri_ptr);
+                            }
+                        }
+                    }
+                    if source_url.is_empty()
+                        || !is_allowed_web_navigation_url(&source_url)
+                        || source_url.eq_ignore_ascii_case("about:blank")
+                    {
+                        source_url = state_c
+                            .tabs
+                            .read()
+                            .ok()
+                            .and_then(|tabs| {
+                                tabs.iter()
+                                    .find(|t| t.id == tid_c)
+                                    .map(|t| t.url.clone())
+                            })
+                            .unwrap_or_default();
+                    }
+
+                    // net::ERR_FAILED (e.g. Service Worker fetch rejection or stale WebView2 Reload())
+                    // reports COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN with http_status == 0.
+                    let is_client_err_failed = !is_success
+                        && status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
+                        && http_status == 0;
+
+                    let recovery = state_c
+                        .tab_lifecycle
+                        .write()
+                        .ok()
+                        .map(|mut lc| {
+                            lc.on_navigation_completed(
+                                &tid_c,
+                                wv_gen,
+                                is_success,
+                                is_client_err_failed,
+                                &source_url,
+                            )
+                        })
+                        .unwrap_or(NavFailureRecovery::None);
+
+                    match recovery {
+                        NavFailureRecovery::None => {}
+                        NavFailureRecovery::BypassCacheReload => {
+                            let app_bg = app_c.clone();
+                            let state_bg = state_c.clone();
+                            let tid_bg = tid_c.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                                if !is_current_tab_gen(&state_bg, &tid_bg, wv_gen) {
+                                    return;
+                                }
+                                if let Some(tab_wv) = get_tab_webview(&app_bg, &state_bg, &tid_bg) {
+                                    let app_fb = app_bg.clone();
+                                    let state_fb = state_bg.clone();
+                                    let tid_fb = tid_bg.clone();
+                                    let dispatched = tab_wv
+                                        .with_webview(move |pwv| {
+                                            let ok = unsafe {
+                                                if let Ok(cwv) = pwv.controller().CoreWebView2() {
+                                                    let method: Vec<u16> =
+                                                        "Page.reload ".encode_utf16().collect();
+                                                    let params: Vec<u16> =
+                                                        "{"ignoreCache":true} "
+                                                            .encode_utf16()
+                                                            .collect();
+                                                    let cdp_handler =
+                                                        CallDevToolsProtocolMethodCompletedHandler::create(
+                                                            Box::new(|_res, _json| Ok(())),
+                                                        );
+                                                    cwv.CallDevToolsProtocolMethod(
+                                                        PCWSTR::from_raw(method.as_ptr()),
+                                                        PCWSTR::from_raw(params.as_ptr()),
+                                                        &cdp_handler,
+                                                    )
+                                                    .is_ok()
+                                                } else {
+                                                    false
+                                                }
+                                            };
+                                            if !ok {
+                                                let app_r = app_fb.clone();
+                                                let state_r = state_fb.clone();
+                                                let tid_r = tid_fb.clone();
+                                                tauri::async_runtime::spawn(async move {
+                                                    let _ = recreate_tab_webview_for_reload(
+                                                        &app_r, &state_r, &tid_r,
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .is_ok();
+                                    if !dispatched {
+                                        let _ = recreate_tab_webview_for_reload(
+                                            &app_bg, &state_bg, &tid_bg,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        NavFailureRecovery::RecreateWebview => {
+                            let app_bg = app_c.clone();
+                            let state_bg = state_c.clone();
+                            let tid_bg = tid_c.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                                if !is_current_tab_gen(&state_bg, &tid_bg, wv_gen) {
+                                    return;
+                                }
+                                let _ = recreate_tab_webview_for_reload(
+                                    &app_bg, &state_bg, &tid_bg,
+                                );
+                            });
+                        }
+                    }
+                    Ok(())
+                },
+            ));
+            let mut token: i64 = 0;
+            let _ = core_wv.add_NavigationCompleted(&handler, &mut token);
         }
     });
 }

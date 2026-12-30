@@ -6913,12 +6913,14 @@ fn attach_native_navigation_error_hooks(
                                         .with_webview(move |pwv| {
                                             let ok = unsafe {
                                                 if let Ok(cwv) = pwv.controller().CoreWebView2() {
-                                                    let method: Vec<u16> =
-                                                        "Page.reload ".encode_utf16().collect();
-                                                    let params: Vec<u16> =
-                                                        "{"ignoreCache":true} "
-                                                            .encode_utf16()
-                                                            .collect();
+                                                    let method: Vec<u16> = "Page.reload"
+                                                        .encode_utf16()
+                                                        .chain(std::iter::once(0))
+                                                        .collect();
+                                                    let params: Vec<u16> = r#"{"ignoreCache":true}"#
+                                                        .encode_utf16()
+                                                        .chain(std::iter::once(0))
+                                                        .collect();
                                                     let cdp_handler =
                                                         CallDevToolsProtocolMethodCompletedHandler::create(
                                                             Box::new(|_res, _json| Ok(())),

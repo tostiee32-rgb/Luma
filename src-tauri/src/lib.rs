@@ -1218,6 +1218,16 @@ mod tests {
             ReloadAction::ReloadWithWatchdog { .. }
         ));
 
+        // Hyperbeam and any host that previously hit client-side ERR_FAILED bypass cache/SW directly.
+        assert!(lc.should_bypass_cache_reload(&url));
+        let other_url = format!("{}://{}{}", "https", "sw-broken.example", "/room/1");
+        assert!(!lc.should_bypass_cache_reload(&other_url));
+        assert_eq!(
+            lc.on_navigation_completed("t3", 20, false, true, &other_url),
+            NavFailureRecovery::BypassCacheReload
+        );
+        assert!(lc.should_bypass_cache_reload(&other_url));
+
         // Non-ERR_FAILED errors (e.g. DNS / 404) do not auto-recover, but manual reload recreates cleanly.
         assert_eq!(
             lc.on_navigation_completed("t2", 10, false, false, &url),

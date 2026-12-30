@@ -100,7 +100,7 @@ fn ensure_menu_window(
     .inner_size(276.0, 320.0)
     .decorations(false)
     .resizable(false)
-    .always_on_top(true)
+    .always_on_top(false)
     .skip_taskbar(true)
     .shadow(true)
     .focused(false)
@@ -315,10 +315,12 @@ fn open_floating_menu_opts(
                 if !browser::is_luma_foreground(&app_fb) {
                     close_floating_menu(&app_fb, &state_fb);
                 } else if let Some(mw) = app_fb.get_webview_window("luma-menu") {
+                    browser::attach_popup_owner_to_main(&app_fb, &mw);
                     if !mw.is_visible().unwrap_or(false) {
                         let _ = mw.show();
                         let _ = mw.set_focus();
                     }
+                    browser::spawn_popup_foreground_guard(app_fb.clone(), state_fb.clone());
                 }
             }
         });
@@ -361,10 +363,12 @@ pub fn resize_floating_menu(
     let pos = compute_menu_physical_pos(&main_win, ax, ay, align_right, w, h);
     let _ = menu_win.set_size(LogicalSize::new(w, h));
     let _ = menu_win.set_position(pos);
+    browser::attach_popup_owner_to_main(app, &menu_win);
     if !menu_win.is_visible().unwrap_or(false) {
         let _ = menu_win.show();
         let _ = menu_win.set_focus();
     }
+    browser::spawn_popup_foreground_guard(app.clone(), state.clone());
     Ok(())
 }
 

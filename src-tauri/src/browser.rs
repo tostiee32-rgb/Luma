@@ -715,6 +715,7 @@ pub struct TabLifecycleTracker {
     needs_repaint_after_gpu_reset: HashSet<String>,
     failed_nav_tabs: HashMap<String, u64>,
     nav_recovery: HashMap<String, FailedNavRecoveryState>,
+    hard_reload_hosts: HashSet<String>,
 }
 
 impl TabLifecycleTracker {
@@ -786,6 +787,9 @@ impl TabLifecycleTracker {
         let norm = norm_history_url(url.trim()).to_string();
         if norm.is_empty() {
             return NavFailureRecovery::None;
+        }
+        if let Some(host) = extract_host(&norm) {
+            self.hard_reload_hosts.insert(host.to_ascii_lowercase());
         }
 
         let now = std::time::Instant::now();
@@ -869,6 +873,16 @@ impl TabLifecycleTracker {
 
     pub fn take_needs_gpu_repaint(&mut self, tab_id: &str) -> bool {
         self.needs_repaint_after_gpu_reset.remove(tab_id)
+    }
+
+    pub fn should_bypass_cache_reload(&self, url: &str) -> bool {
+        let Some(host) = extract_host(url) else {
+            return false;
+        };
+        let h = host.to_ascii_lowercase();
+        h == "hyperbeam.com"
+            || h.ends_with(".hyperbeam.com")
+            || self.hard_reload_hosts.contains(&h)
     }
 
     pub fn remove_tab(&mut self, tab_id: &str) {
@@ -3711,7 +3725,7 @@ pub fn open_or_toggle_ublock_popup(
         .inner_size(pop_w_log, pop_h_log)
         .decorations(false)
         .resizable(false)
-        .always_on_top(true)
+        .always_on_top(false)
         .skip_taskbar(true)
         .shadow(true)
         .visible(false)
@@ -3740,8 +3754,10 @@ pub fn open_or_toggle_ublock_popup(
     }
     let st = build_ublock_popup_state(state, Some(&ext_id));
     let _ = app.emit_to("ext-popup", "popup:state", &st);
+    attach_popup_owner_to_main(app, &pop);
     let _ = pop.show();
     let _ = pop.set_focus();
+    spawn_popup_foreground_guard(app.clone(), state.clone());
     Ok(())
 }
 
@@ -3842,7 +3858,7 @@ pub fn show_omnibox_popup(
         .inner_size(pop_w, pop_h)
         .decorations(false)
         .resizable(false)
-        .always_on_top(true)
+        .always_on_top(false)
         .skip_taskbar(true)
         .shadow(true)
         .focused(false)
@@ -3861,12 +3877,18 @@ pub fn show_omnibox_popup(
     let _ = win.set_size(LogicalSize::new(pop_w, pop_h));
     let _ = win.set_position(PhysicalPosition::new(px, py));
     let _ = app.emit_to("luma-omnibox", "omnibox:data", &payload);
+    if !is_luma_foreground(app) {
+        hide_window_immediate(&win);
+        return Ok(());
+    }
+    attach_popup_owner_to_main(app, &win);
     if !win.is_visible().unwrap_or(false) {
         // Show without activating so main never loses OS focus or blurs #omniboxInput.
         show_window_no_activate(&win);
         #[cfg(not(target_os = "windows"))]
         focus_chrome_webview(app);
     }
+    spawn_popup_foreground_guard(app.clone(), state.clone());
     if created_fresh {
         let app_c = app.clone();
         let payload_c = payload.clone();
@@ -6073,7 +6095,48 @@ extern "system" {
     ) -> i32;
     fn GetWindowLongPtrW(hwnd: *mut std::ffi::c_void, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: *mut std::ffi::c_void, index: i32, new_long: isize) -> isize;
+    fn GetForegroundWindow() -> *mut std::ffi::c_void;
+    fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, process_id: *mut u32) -> u32;
 }
+
+/// Sets Luma's `main` window as the Win32 owner of `popup` and ensures `WS_EX_TOPMOST` is cleared.
+/// Windows then guarantees `popup` stays above Luma (and all its WebView2 tabs) while NEVER
+/// appearing on top of other apps (like Discord) when those apps are in front of Luma.
+#[cfg(target_os = "windows")]
+pub(crate) fn attach_popup_owner_to_main(app: &AppHandle, popup: &tauri::WebviewWindow) {
+    const GWLP_HWNDPARENT: i32 = -8;
+    const HWND_NOTOPMOST: *mut std::ffi::c_void = (-2isize) as *mut std::ffi::c_void;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    let Some(main_win) = app.get_window("main") else {
+        return;
+    };
+    if let (Ok(main_hwnd), Ok(pop_hwnd)) = (main_win.hwnd(), popup.hwnd()) {
+        unsafe {
+            let raw_main: *mut std::ffi::c_void = std::mem::transmute_copy(&main_hwnd);
+            let raw_pop: *mut std::ffi::c_void = std::mem::transmute_copy(&pop_hwnd);
+            if !raw_main.is_null() && !raw_pop.is_null() {
+                if GetWindowLongPtrW(raw_pop, GWLP_HWNDPARENT) != raw_main as isize {
+                    let _ = SetWindowLongPtrW(raw_pop, GWLP_HWNDPARENT, raw_main as isize);
+                }
+                let _ = SetWindowPos(
+                    raw_pop,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn attach_popup_owner_to_main(_app: &AppHandle, _popup: &tauri::WebviewWindow) {}
 
 #[cfg(target_os = "windows")]
 fn show_window_no_activate(win: &tauri::WebviewWindow) {
@@ -6081,7 +6144,7 @@ fn show_window_no_activate(win: &tauri::WebviewWindow) {
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
     const SW_SHOWNOACTIVATE: i32 = 4;
-    const HWND_TOPMOST: *mut std::ffi::c_void = (-1isize) as *mut std::ffi::c_void;
+    const HWND_TOP: *mut std::ffi::c_void = std::ptr::null_mut();
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
@@ -6099,7 +6162,7 @@ fn show_window_no_activate(win: &tauri::WebviewWindow) {
                 let _ = ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(
                     raw_hwnd,
-                    HWND_TOPMOST,
+                    HWND_TOP,
                     0,
                     0,
                     0,
@@ -6137,9 +6200,28 @@ pub(crate) fn hide_window_immediate(win: &tauri::WebviewWindow) {
     let _ = win.hide();
 }
 
-/// Returns true only when Luma's main window is visible, not minimized, and either the main
-/// window or one of its floating popups currently has OS focus. Prevents topmost popups
-/// (like the Downloads panel) from appearing on top of other apps when Luma is in the background.
+/// Returns true only when Luma's main window is visible, not minimized, and the OS foreground
+/// window belongs to this Luma process (authoritative Win32 `GetForegroundWindow()` check).
+#[cfg(target_os = "windows")]
+pub(crate) fn is_luma_foreground(app: &AppHandle) -> bool {
+    let Some(main_win) = app.get_window("main") else {
+        return false;
+    };
+    if !main_win.is_visible().unwrap_or(false) || main_win.is_minimized().unwrap_or(false) {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut fg_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+        fg_pid == std::process::id()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn is_luma_foreground(app: &AppHandle) -> bool {
     let Some(main_win) = app.get_window("main") else {
         return false;
@@ -6160,6 +6242,47 @@ pub(crate) fn is_luma_foreground(app: &AppHandle) -> bool {
         }
     }
     false
+}
+
+static POPUP_FG_GUARD_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Runs a lightweight foreground watcher ONLY while at least one floating popup is visible.
+/// Immediately dismisses all floating popups the moment another application takes OS focus,
+/// eliminating any wry/WebView2 missed-blur edge cases, then exits (zero idle CPU).
+pub(crate) fn spawn_popup_foreground_guard(app: AppHandle, state: Arc<AppState>) {
+    if POPUP_FG_GUARD_ACTIVE
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+            let any_visible = ["luma-menu", "luma-omnibox", "ext-popup"].iter().any(|lbl| {
+                app.get_webview_window(lbl)
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false)
+            });
+            if !any_visible {
+                break;
+            }
+            if !is_luma_foreground(&app) {
+                close_omnibox_popup(&app);
+                crate::menus::close_floating_menu(&app, &state);
+                close_ublock_popup(&app, &state);
+                let _ = app.emit_to("chrome", "window:focus_changed", false);
+                break;
+            }
+        }
+        POPUP_FG_GUARD_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -6341,13 +6464,27 @@ pub fn reload_or_recover_tab_webview(
 
     #[cfg(target_os = "windows")]
     {
+        let bypass_cache = state
+            .tabs
+            .read()
+            .ok()
+            .and_then(|tabs| tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
+            .and_then(|u| {
+                state
+                    .tab_lifecycle
+                    .read()
+                    .ok()
+                    .map(|lc| lc.should_bypass_cache_reload(&u))
+            })
+            .unwrap_or(false);
         let app_c = app.clone();
         let state_c = state.clone();
         let tid_c = tab_id.to_string();
         let dispatch_ok = wv
             .with_webview(move |platform_wv| {
                 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
-                use windows_core::Interface;
+                use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+                use windows_core::{Interface, PCWSTR};
 
                 let ok = unsafe {
                     let controller = platform_wv.controller();
@@ -6362,7 +6499,31 @@ pub fn reload_or_recover_tab_webview(
                         }
                         let mut pid: u32 = 0;
                         let proc_ok = core_wv.BrowserProcessId(&mut pid).is_ok() && pid != 0;
-                        proc_ok && core_wv.Reload().is_ok()
+                        if !proc_ok {
+                            false
+                        } else if bypass_cache {
+                            let method: Vec<u16> = "Page.reload"
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let params: Vec<u16> = r#"{"ignoreCache":true}"#
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let cdp_handler = CallDevToolsProtocolMethodCompletedHandler::create(
+                                Box::new(|_res, _json| Ok(())),
+                            );
+                            core_wv
+                                .CallDevToolsProtocolMethod(
+                                    PCWSTR::from_raw(method.as_ptr()),
+                                    PCWSTR::from_raw(params.as_ptr()),
+                                    &cdp_handler,
+                                )
+                                .is_ok()
+                                || core_wv.Reload().is_ok()
+                        } else {
+                            core_wv.Reload().is_ok()
+                        }
                     } else {
                         false
                     }

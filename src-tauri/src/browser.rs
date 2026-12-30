@@ -1640,7 +1640,7 @@ pub fn ensure_gemini_webview(app: &AppHandle, state: &Arc<AppState>) -> Result<(
     #[cfg(target_os = "windows")]
     {
         builder = builder
-            .additional_browser_args("--disable-blink-features=AutomationControlled --enable-smooth-scrolling")
+            .additional_browser_args("--disable-blink-features=AutomationControlled --enable-smooth-scrolling --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding")
             .browser_extensions_enabled(true);
     }
 
@@ -1862,7 +1862,7 @@ pub fn ensure_tab_webview(
 
     #[cfg(target_os = "windows")]
     {
-        builder = builder.additional_browser_args("--disable-blink-features=AutomationControlled --enable-smooth-scrolling");
+        builder = builder.additional_browser_args("--disable-blink-features=AutomationControlled --enable-smooth-scrolling --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding");
         if !incognito {
             builder = builder.browser_extensions_enabled(true);
         }

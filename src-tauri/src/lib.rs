@@ -309,8 +309,24 @@ pub fn run() {
                             .get_webview_window("luma-omnibox")
                             .and_then(|w| w.is_focused().ok())
                             .unwrap_or(false);
+                        let menu_focused = handle_for_win
+                            .get_webview_window("luma-menu")
+                            .and_then(|w| w.is_focused().ok())
+                            .unwrap_or(false);
+                        let ext_focused = handle_for_win
+                            .get_webview_window("ext-popup")
+                            .and_then(|w| w.is_focused().ok())
+                            .unwrap_or(false);
                         if !omni_focused {
                             browser::close_omnibox_popup(&handle_for_win);
+                        }
+                        if !menu_focused {
+                            menus::close_floating_menu(&handle_for_win, &state_for_win);
+                        }
+                        if !ext_focused {
+                            browser::close_ublock_popup(&handle_for_win, &state_for_win);
+                        }
+                        if !omni_focused && !menu_focused && !ext_focused {
                             let _ = handle_for_win.emit_to("chrome", "window:focus_changed", false);
                         }
                     } else {
@@ -321,6 +337,8 @@ pub fn run() {
                 }
                 WindowEvent::Moved(_) => {
                     browser::close_omnibox_popup(&handle_for_win);
+                    menus::close_floating_menu(&handle_for_win, &state_for_win);
+                    browser::close_ublock_popup(&handle_for_win, &state_for_win);
                     browser::sync_layout(&handle_for_win, &state_for_win);
                     browser::update_cached_normal_window_bounds(&handle_for_win, &state_for_win);
                 }

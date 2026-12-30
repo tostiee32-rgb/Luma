@@ -114,7 +114,7 @@ fn ensure_menu_window(
     win.on_window_event(move |ev| {
         if let WindowEvent::Focused(false) = ev {
             if win_clone.is_visible().unwrap_or(false) {
-                let _ = win_clone.hide();
+                browser::hide_window_immediate(&win_clone);
                 let key = state_blur
                     .active_native_menu
                     .write()
@@ -135,9 +135,7 @@ fn ensure_menu_window(
 
 pub fn close_floating_menu(app: &AppHandle, state: &Arc<AppState>) {
     if let Some(win) = app.get_webview_window("luma-menu") {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
-        }
+        browser::hide_window_immediate(&win);
     }
     let prev = state
         .active_native_menu
@@ -248,6 +246,10 @@ fn open_floating_menu_opts(
     let Some(main_win) = app.get_window("main") else {
         return Err("Main window not found".into());
     };
+    if !browser::is_luma_foreground(app) {
+        close_floating_menu(app, state);
+        return Ok(());
+    }
     let (theme, accent_color) = theme_meta(state);
     let payload = json!({
         "menuKey": menu_key,
@@ -310,7 +312,9 @@ fn open_floating_menu_opts(
                 .as_deref()
                 == Some(key_fb.as_str());
             if still_same {
-                if let Some(mw) = app_fb.get_webview_window("luma-menu") {
+                if !browser::is_luma_foreground(&app_fb) {
+                    close_floating_menu(&app_fb, &state_fb);
+                } else if let Some(mw) = app_fb.get_webview_window("luma-menu") {
                     if !mw.is_visible().unwrap_or(false) {
                         let _ = mw.show();
                         let _ = mw.set_focus();
@@ -341,6 +345,10 @@ pub fn resize_floating_menu(
         .map(|g| g.is_some())
         .unwrap_or(false);
     if !has_active_menu {
+        return Ok(());
+    }
+    if !browser::is_luma_foreground(app) {
+        close_floating_menu(app, state);
         return Ok(());
     }
     let (ax, ay, align_right) = state

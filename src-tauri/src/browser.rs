@@ -3639,7 +3639,7 @@ pub fn emit_ublock_popup_state_if_visible(app: &AppHandle, state: &Arc<AppState>
 
 pub fn close_ublock_popup(app: &AppHandle, state: &Arc<AppState>) {
     if let Some(pop) = app.get_webview_window("ext-popup") {
-        let _ = pop.hide();
+        hide_window_immediate(&pop);
     }
     if let Ok(mut last) = state.last_menu_closed.write() {
         *last = Some(("ext-popup".to_string(), std::time::Instant::now()));
@@ -3656,7 +3656,7 @@ pub fn open_or_toggle_ublock_popup(
     crate::menus::close_floating_menu(app, state);
     if let Some(pop) = app.get_webview_window("ext-popup") {
         if pop.is_visible().unwrap_or(false) {
-            let _ = pop.hide();
+            hide_window_immediate(&pop);
             if let Ok(mut last) = state.last_menu_closed.write() {
                 *last = Some(("ext-popup".to_string(), std::time::Instant::now()));
             }
@@ -3723,7 +3723,7 @@ pub fn open_or_toggle_ublock_popup(
         win.on_window_event(move |ev| {
             if let WindowEvent::Focused(false) = ev {
                 if pop_clone.is_visible().unwrap_or(false) {
-                    let _ = pop_clone.hide();
+                    hide_window_immediate(&pop_clone);
                     if let Ok(mut last) = state_blur.last_menu_closed.write() {
                         *last = Some(("ext-popup".to_string(), std::time::Instant::now()));
                     }
@@ -6119,7 +6119,7 @@ fn show_window_no_activate(win: &tauri::WebviewWindow) {
 }
 
 #[cfg(target_os = "windows")]
-fn hide_window_immediate(win: &tauri::WebviewWindow) {
+pub(crate) fn hide_window_immediate(win: &tauri::WebviewWindow) {
     const SW_HIDE: i32 = 0;
     if let Ok(hwnd) = win.hwnd() {
         unsafe {
@@ -6133,8 +6133,33 @@ fn hide_window_immediate(win: &tauri::WebviewWindow) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn hide_window_immediate(win: &tauri::WebviewWindow) {
+pub(crate) fn hide_window_immediate(win: &tauri::WebviewWindow) {
     let _ = win.hide();
+}
+
+/// Returns true only when Luma's main window is visible, not minimized, and either the main
+/// window or one of its floating popups currently has OS focus. Prevents topmost popups
+/// (like the Downloads panel) from appearing on top of other apps when Luma is in the background.
+pub(crate) fn is_luma_foreground(app: &AppHandle) -> bool {
+    let Some(main_win) = app.get_window("main") else {
+        return false;
+    };
+    if !main_win.is_visible().unwrap_or(false) || main_win.is_minimized().unwrap_or(false) {
+        return false;
+    }
+    if main_win.is_focused().unwrap_or(false) {
+        return true;
+    }
+    for label in ["luma-menu", "luma-omnibox", "ext-popup"] {
+        if app
+            .get_webview_window(label)
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(not(target_os = "windows"))]

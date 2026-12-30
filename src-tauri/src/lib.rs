@@ -305,8 +305,14 @@ pub fn run() {
                         return;
                     }
                     if !focused {
-                        browser::close_omnibox_popup(&handle_for_win);
-                        let _ = handle_for_win.emit_to("chrome", "window:focus_changed", false);
+                        let omni_focused = handle_for_win
+                            .get_webview_window("luma-omnibox")
+                            .and_then(|w| w.is_focused().ok())
+                            .unwrap_or(false);
+                        if !omni_focused {
+                            browser::close_omnibox_popup(&handle_for_win);
+                            let _ = handle_for_win.emit_to("chrome", "window:focus_changed", false);
+                        }
                     } else {
                         // Do NOT call chrome_wv.set_focus() here: on Windows/wry, MoveFocus from
                         // WindowEvent::Focused(true) re-raises Focused(true) in a ~140 Hz loop.

@@ -3748,9 +3748,11 @@ pub fn show_omnibox_popup(
     let px = inner_pos.x + (x * scale).round() as i32;
     let py = inner_pos.y + (y * scale).round() as i32;
 
+    let mut created_fresh = false;
     let win = if let Some(existing) = app.get_webview_window("luma-omnibox") {
         existing
     } else {
+        created_fresh = true;
         WebviewWindowBuilder::new(
             app,
             "luma-omnibox",
@@ -3780,9 +3782,24 @@ pub fn show_omnibox_popup(
     let _ = win.set_position(PhysicalPosition::new(px, py));
     let _ = app.emit_to("luma-omnibox", "omnibox:data", &payload);
     if !win.is_visible().unwrap_or(false) {
-        let _ = win.show();
-        // Keep focus on the Chrome omnibox input so typing is uninterrupted!
+        // Show without activating so main never loses OS focus or blurs #omniboxInput.
+        show_window_no_activate(&win);
+        #[cfg(not(target_os = "windows"))]
         focus_chrome_webview(app);
+    }
+    if created_fresh {
+        let app_c = app.clone();
+        let payload_c = payload.clone();
+        tauri::async_runtime::spawn(async move {
+            for delay_ms in [120u64, 300u64] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                if let Some(w) = app_c.get_webview_window("luma-omnibox") {
+                    if w.is_visible().unwrap_or(false) {
+                        let _ = app_c.emit_to("luma-omnibox", "omnibox:data", &payload_c);
+                    }
+                }
+            }
+        });
     }
     Ok(())
 }
@@ -5974,6 +5991,51 @@ extern "system" {
         hrgn_update: *mut std::ffi::c_void,
         flags: u32,
     ) -> i32;
+    fn GetWindowLongPtrW(hwnd: *mut std::ffi::c_void, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: *mut std::ffi::c_void, index: i32, new_long: isize) -> isize;
+}
+
+#[cfg(target_os = "windows")]
+fn show_window_no_activate(win: &tauri::WebviewWindow) {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const HWND_TOPMOST: *mut std::ffi::c_void = (-1isize) as *mut std::ffi::c_void;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let raw_hwnd: *mut std::ffi::c_void = std::mem::transmute_copy(&hwnd);
+            if !raw_hwnd.is_null() {
+                let ex = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+                let desired = ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                if desired != ex {
+                    let _ = SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, desired);
+                }
+                let _ = ShowWindow(raw_hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    raw_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                return;
+            }
+        }
+    }
+    let _ = win.show();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_window_no_activate(win: &tauri::WebviewWindow) {
+    let _ = win.show();
 }
 
 #[cfg(not(target_os = "windows"))]

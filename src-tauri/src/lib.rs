@@ -331,6 +331,7 @@ pub fn run() {
                         if let Ok(mut cache) = state_for_win.last_layout_rects.write() {
                             cache.clear();
                         }
+                        browser::close_omnibox_popup(&handle_for_win);
                         browser::close_ublock_popup(&handle_for_win, &state_for_win);
                         menus::close_floating_menu(&handle_for_win, &state_for_win);
                         if let Some(sheet) = handle_for_win.get_window("gemini-sheet") {

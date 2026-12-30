@@ -3709,9 +3709,7 @@ pub fn recreate_tab_webview_for_reload(
 
 pub fn close_omnibox_popup(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("luma-omnibox") {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
-        }
+        hide_window_immediate(&win);
     }
 }
 
@@ -6036,6 +6034,25 @@ fn show_window_no_activate(win: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 fn show_window_no_activate(win: &tauri::WebviewWindow) {
     let _ = win.show();
+}
+
+#[cfg(target_os = "windows")]
+fn hide_window_immediate(win: &tauri::WebviewWindow) {
+    const SW_HIDE: i32 = 0;
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let raw_hwnd: *mut std::ffi::c_void = std::mem::transmute_copy(&hwnd);
+            if !raw_hwnd.is_null() {
+                let _ = ShowWindow(raw_hwnd, SW_HIDE);
+            }
+        }
+    }
+    let _ = win.hide();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide_window_immediate(win: &tauri::WebviewWindow) {
+    let _ = win.hide();
 }
 
 #[cfg(not(target_os = "windows"))]

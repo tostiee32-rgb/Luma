@@ -1985,15 +1985,26 @@
       }
     });
 
+    const dismissOmniboxIfUnfocused = () => {
+      setTimeout(() => {
+        if (
+          activeOverlay === 'omnibox' &&
+          (!document.hasFocus() || document.activeElement !== omni)
+        ) {
+          closeAllOverlays();
+        }
+      }, 80);
+    };
     omni.addEventListener('blur', () => {
       if (Date.now() - searchContextMenuAt >= 250) {
         deselectSearchInput(omni, false);
       }
-      setTimeout(() => {
-        if (activeOverlay === 'omnibox' && document.activeElement !== omni) {
-          closeAllOverlays();
-        }
-      }, 130);
+      dismissOmniboxIfUnfocused();
+    });
+    window.addEventListener('blur', () => {
+      if (activeOverlay === 'omnibox') {
+        dismissOmniboxIfUnfocused();
+      }
     });
 
     async function fetchSuggestions(q) {
@@ -2491,6 +2502,9 @@
       const focused = !!ev.payload;
       windowHasOsFocus = focused;
       if (!focused) {
+        if (activeOverlay === 'omnibox') {
+          closeAllOverlays();
+        }
         pendingSearchRestore = null;
         const active = isSearchInputEl(document.activeElement)
           ? document.activeElement

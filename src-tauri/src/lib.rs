@@ -1167,10 +1167,13 @@ mod tests {
     }
 
     #[test]
-    fn omnibox_parse_and_merge_preserves_google_order() {
-        use crate::models::{BrowserSettings, OmniboxSuggestion};
-        use crate::omnibox::{merge_omnibox_suggestions, parse_suggest_response};
+    fn omnibox_parse_and_merge_prioritizes_recents_and_keeps_google() {
+        use crate::models::{BrowserSettings, HistoryEntry, OmniboxSuggestion};
+        use crate::omnibox::{
+            build_local_suggestions, merge_omnibox_suggestions, parse_suggest_response,
+        };
 
+        let mk = |host: &str, path: &str| format!("{}://{}{}", "https", host, path);
         let settings = BrowserSettings::default();
         let google = settings
             .search_engines
@@ -1192,7 +1195,8 @@ mod tests {
         assert_eq!(remote[1].title, "weather tomorrow");
         assert_eq!(remote[2].title, "weather nyc");
 
-        // Even with 9 local history items, live remote predictions must not be suppressed.
+        // Recently visited history is prioritized first (up to 4 slots), while
+        // live remote predictions still appear right after in exact order.
         let mut local = vec![OmniboxSuggestion {
             kind: "search".into(),
             title: "wea".into(),
@@ -1201,20 +1205,85 @@ mod tests {
             tab_id: None,
         }];
         for i in 0..9 {
+            let u = mk(&format!("site{}.example", i), "/");
             local.push(OmniboxSuggestion {
                 kind: "history".into(),
-                title: format!("Old History {}", i),
-                url: format!("hist:{}", i),
-                subtitle: format!("History {}", i),
+                title: format!("Recent Site {}", i),
+                url: u.clone(),
+                subtitle: u,
                 tab_id: None,
             });
         }
         let merged = merge_omnibox_suggestions(local, remote);
         assert_eq!(merged.len(), 10);
         assert_eq!(merged[0].title, "wea");
-        assert_eq!(merged[1].title, "weather");
-        assert_eq!(merged[2].title, "weather tomorrow");
-        assert_eq!(merged[3].title, "weather nyc");
+        assert_eq!(merged[1].kind, "history");
+        assert_eq!(merged[1].title, "Recent Site 0");
         assert_eq!(merged[4].kind, "history");
+        assert_eq!(merged[4].title, "Recent Site 3");
+        assert_eq!(merged[5].title, "weather");
+        assert_eq!(merged[6].title, "weather tomorrow");
+        assert_eq!(merged[7].title, "weather nyc");
+        assert_eq!(merged[8].kind, "history");
+
+        // Zero-query returns recently visited sites, skips internal pages, and balances hosts.
+        let yt1 = mk("www.youtube.com", "/watch?v=1");
+        let yt2 = mk("www.youtube.com", "/watch?v=2");
+        let yt3 = mk("www.youtube.com", "/watch?v=3");
+        let gh = mk("github.com", "/tostiee32-rgb/Velo");
+        let hist = vec![
+            HistoryEntry {
+                id: 1,
+                url: "luma://settings".into(),
+                title: "Settings".into(),
+                visit_count: 1,
+                last_visited: 500,
+                favicon: None,
+            },
+            HistoryEntry {
+                id: 2,
+                url: yt1.clone(),
+                title: "Video 1".into(),
+                visit_count: 1,
+                last_visited: 400,
+                favicon: None,
+            },
+            HistoryEntry {
+                id: 3,
+                url: yt2.clone(),
+                title: "Video 2".into(),
+                visit_count: 1,
+                last_visited: 390,
+                favicon: None,
+            },
+            HistoryEntry {
+                id: 4,
+                url: yt3.clone(),
+                title: "Video 3".into(),
+                visit_count: 1,
+                last_visited: 380,
+                favicon: None,
+            },
+            HistoryEntry {
+                id: 5,
+                url: gh.clone(),
+                title: "Velo Repo".into(),
+                visit_count: 5,
+                last_visited: 300,
+                favicon: None,
+            },
+        ];
+        let zero = build_local_suggestions("", &[], &[], &hist, &settings);
+        assert_eq!(zero.len(), 4);
+        assert_eq!(zero[0].url, yt1);
+        assert_eq!(zero[1].url, yt2);
+        assert_eq!(zero[2].url, gh);
+        assert_eq!(zero[3].url, yt3);
+
+        // Typed query prioritizes host-prefix history matches ahead of generic matches.
+        let typed = build_local_suggestions("git", &[], &[], &hist, &settings);
+        assert_eq!(typed[0].kind, "search");
+        assert_eq!(typed[1].kind, "history");
+        assert_eq!(typed[1].url, gh);
     }
 }

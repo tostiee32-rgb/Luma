@@ -20,12 +20,12 @@
   let currentItems = [];
 
   function iconFor(item) {
-    if (item.favicon && item.favicon.startsWith('data:image/')) {
-      return `<span class="omni-ico"><img src="${esc(item.favicon)}" alt="" /></span>`;
-    }
     if (item.kind === 'search') return `<span class="omni-ico">${ICON_SEARCH}</span>`;
     if (item.kind === 'bang') return `<span class="omni-ico" style="color:var(--accent)">${ICON_BOLT}</span>`;
     if (item.kind === 'internal') return `<span class="omni-ico"><img src="assets/luma.svg" width="16" height="16" alt="" /></span>`;
+    if (item.favicon && item.favicon.startsWith('data:image/')) {
+      return `<span class="omni-ico"><img src="${esc(item.favicon)}" alt="" /></span>`;
+    }
     if (item.kind === 'bookmark') return `<span class="omni-ico">${ICON_STAR}</span>`;
     if (item.kind === 'tab') return `<span class="omni-ico">${ICON_TAB}</span>`;
     if (item.kind === 'history') return `<span class="omni-ico">${ICON_CLOCK}</span>`;

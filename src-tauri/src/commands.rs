@@ -593,7 +593,7 @@ pub async fn get_omnibox_suggestions(
     let settings = state.settings.read().map(|g| g.clone()).unwrap_or_default();
     let tabs = state.tabs.read().map(|g| g.clone()).unwrap_or_default();
     let bookmarks = state.storage.get_bookmarks().unwrap_or_default();
-    let history = state.storage.get_history(&query, 20).unwrap_or_default();
+    let history = state.storage.get_history(&query, 60).unwrap_or_default();
 
     let local = omnibox::build_local_suggestions(&query, &tabs, &bookmarks, &history, &settings);
 

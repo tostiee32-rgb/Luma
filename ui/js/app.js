@@ -1879,11 +1879,41 @@
     $('homeBtn').onclick = () => navigateActive(settings?.homepageUrl || 'luma://newtab');
 
     const omni = $('omniboxInput');
+    let lastOmniFocusAt = 0;
+    const shouldShowZeroQueryRecents = () => {
+      const val = omni.value.trim();
+      if (!val) return true;
+      const tab = activeTab();
+      return !!(tab && !isInternalUrl(tab.url) && val === tab.url);
+    };
     omni.addEventListener('focus', () => {
+      const suppress = suppressNextOmniFocusDropdown;
+      suppressNextOmniFocusDropdown = false;
       if (!restoringSearchFocus && !pendingSearchRestore) {
         omni.select();
+        if (!suppress) {
+          lastOmniFocusAt = Date.now();
+          if (shouldShowZeroQueryRecents()) {
+            omniTypedQuery = '';
+            fetchSuggestions('');
+          } else {
+            omniTypedQuery = omni.value;
+            fetchSuggestions(omni.value);
+          }
+        }
       }
-      suppressNextOmniFocusDropdown = false;
+    });
+    omni.addEventListener('click', () => {
+      if (Date.now() - lastOmniFocusAt < 180) return;
+      if (activeOverlay !== 'omnibox' && !restoringSearchFocus && !pendingSearchRestore) {
+        if (shouldShowZeroQueryRecents()) {
+          omniTypedQuery = '';
+          fetchSuggestions('');
+        } else {
+          omniTypedQuery = omni.value;
+          fetchSuggestions(omni.value);
+        }
+      }
     });
     omni.addEventListener('input', () => {
       clearTimeout(omniDebounce);
@@ -1891,8 +1921,7 @@
       omniSelectedIdx = -1;
       const val = omni.value.trim();
       if (!val) {
-        omniSuggestions = [];
-        closeAllOverlays();
+        fetchSuggestions('');
         return;
       }
       omniDebounce = setTimeout(() => fetchSuggestions(omni.value), 80);
@@ -1916,9 +1945,10 @@
           omniSelectedIdx = omniSelectedIdx + 1 >= omniSuggestions.length ? -1 : omniSelectedIdx + 1;
           previewSelectedOmnibox();
           renderOmniboxDropdown();
-        } else if (omni.value.trim()) {
-          omniTypedQuery = omni.value;
-          fetchSuggestions(omni.value);
+        } else {
+          const q = shouldShowZeroQueryRecents() ? '' : omni.value;
+          omniTypedQuery = q;
+          fetchSuggestions(q);
         }
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
@@ -1969,18 +1999,17 @@
     async function fetchSuggestions(q) {
       const seq = ++omniFetchSeq;
       const trimmed = String(q || '').trim();
-      if (!trimmed) return;
       try {
-        // Stage 1: instant local history, bookmarks, tabs, & bangs
-        const local = await Api.getOmniboxSuggestions(q, false);
+        // Stage 1: instant local recently visited history, bookmarks, tabs, & bangs
+        const local = await Api.getOmniboxSuggestions(trimmed, false);
         if (seq !== omniFetchSeq || document.activeElement !== omni) return;
         omniSuggestions = local;
         omniSelectedIdx = -1;
         renderOmniboxDropdown();
 
-        // Stage 2: merge live remote search predictions starting from 1 character (matches Chrome / Opera GX)
+        // Stage 2: merge live remote search predictions only when user has typed a query
         if (trimmed.length >= 1) {
-          const full = await Api.getOmniboxSuggestions(q, true);
+          const full = await Api.getOmniboxSuggestions(trimmed, true);
           if (seq !== omniFetchSeq || document.activeElement !== omni) return;
           omniSuggestions = full;
           if (omniSelectedIdx >= omniSuggestions.length) omniSelectedIdx = -1;

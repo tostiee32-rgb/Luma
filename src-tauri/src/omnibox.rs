@@ -215,6 +215,43 @@ fn is_local_input(input: &str) -> bool {
     crate::shield::is_local_or_lan_host(host_only)
 }
 
+fn extract_clean_host(raw_url: &str) -> String {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string())
+        .unwrap_or_default()
+}
+
+fn normalize_dedup_url(raw_url: &str) -> String {
+    raw_url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Match quality tier for local history/bookmarks (lower = stronger match).
+/// Within the same tier, callers preserve recency order (`last_visited DESC`).
+fn match_quality_tier(q: &str, url: &str, title: &str) -> Option<u8> {
+    let host = extract_clean_host(url);
+    if !host.is_empty() && host.starts_with(q) {
+        return Some(0);
+    }
+    let title_l = title.to_ascii_lowercase();
+    if title_l.starts_with(q)
+        || title_l
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| !word.is_empty() && word.starts_with(q))
+    {
+        return Some(1);
+    }
+    if !host.is_empty() && host.contains(q) {
+        return Some(2);
+    }
+    let url_l = url.to_ascii_lowercase();
+    if url_l.contains(q) || title_l.contains(q) {
+        return Some(3);
+    }
+    None
+}
+
 pub fn build_local_suggestions(
     query: &str,
     tabs: &[TabInfo],
@@ -224,9 +261,37 @@ pub fn build_local_suggestions(
 ) -> Vec<OmniboxSuggestion> {
     let q = query.trim().to_ascii_lowercase();
     let mut results = Vec::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if q.is_empty() {
-        for h in history.iter().take(6) {
+        // Opera GX-style zero-query dropdown: prioritize recently visited websites
+        // in strict recency order, capping each host to 2 entries on the first pass
+        // so diverse recent sites surface immediately.
+        let mut host_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut deferred_history: Vec<&HistoryEntry> = Vec::new();
+
+        for h in history {
+            if h.url.trim().is_empty()
+                || is_internal_url(&h.url)
+                || h.url.eq_ignore_ascii_case("about:blank")
+            {
+                continue;
+            }
+            let norm = normalize_dedup_url(&h.url);
+            if seen_urls.contains(&norm) {
+                continue;
+            }
+            let host = extract_clean_host(&h.url);
+            let count = host_counts.get(&host).copied().unwrap_or(0);
+            if !host.is_empty() && count >= 2 {
+                deferred_history.push(h);
+                continue;
+            }
+            seen_urls.insert(norm);
+            if !host.is_empty() {
+                *host_counts.entry(host).or_insert(0) += 1;
+            }
             results.push(OmniboxSuggestion {
                 kind: "history".into(),
                 title: if h.title.is_empty() {
@@ -238,7 +303,58 @@ pub fn build_local_suggestions(
                 subtitle: h.url.clone(),
                 tab_id: None,
             });
+            if results.len() >= 8 {
+                break;
+            }
         }
+
+        if results.len() < 8 {
+            for h in deferred_history {
+                let norm = normalize_dedup_url(&h.url);
+                if seen_urls.insert(norm) {
+                    results.push(OmniboxSuggestion {
+                        kind: "history".into(),
+                        title: if h.title.is_empty() {
+                            h.url.clone()
+                        } else {
+                            h.title.clone()
+                        },
+                        url: h.url.clone(),
+                        subtitle: h.url.clone(),
+                        tab_id: None,
+                    });
+                    if results.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if results.len() < 8 {
+            for b in bookmarks {
+                if b.url.trim().is_empty() || is_internal_url(&b.url) {
+                    continue;
+                }
+                let norm = normalize_dedup_url(&b.url);
+                if seen_urls.insert(norm) {
+                    results.push(OmniboxSuggestion {
+                        kind: "bookmark".into(),
+                        title: if b.title.is_empty() {
+                            b.url.clone()
+                        } else {
+                            b.title.clone()
+                        },
+                        url: b.url.clone(),
+                        subtitle: format!("Bookmark - {}", b.folder),
+                        tab_id: None,
+                    });
+                    if results.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+
         return results;
     }
 
@@ -249,6 +365,7 @@ pub fn build_local_suggestions(
         } else {
             format!("Search {} for \"{}\"", eng_name, bang_q)
         };
+        seen_urls.insert(normalize_dedup_url(&bang_url));
         results.push(OmniboxSuggestion {
             kind: "bang".into(),
             title,
@@ -265,6 +382,7 @@ pub fn build_local_suggestions(
         || query.trim().starts_with("https://")
         || query.trim().starts_with("luma://")
     {
+        seen_urls.insert(normalize_dedup_url(&resolved));
         results.push(OmniboxSuggestion {
             kind: "url".into(),
             title: resolved.clone(),
@@ -282,25 +400,93 @@ pub fn build_local_suggestions(
         });
     }
 
+    let mut tabs_added = 0usize;
     for tab in tabs {
         if tab.title.to_ascii_lowercase().contains(&q) || tab.url.to_ascii_lowercase().contains(&q)
         {
+            let norm = normalize_dedup_url(&tab.url);
+            if seen_urls.insert(norm) {
+                results.push(OmniboxSuggestion {
+                    kind: "tab".into(),
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                    subtitle: "Switch to open tab".into(),
+                    tab_id: Some(tab.id.clone()),
+                });
+                tabs_added += 1;
+                if tabs_added >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Prioritize recently visited websites ranked by match tier, preserving
+    // recency (`last_visited DESC`) within each tier.
+    let mut ranked_history: Vec<(u8, usize, &HistoryEntry)> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| !is_internal_url(&h.url) && !h.url.eq_ignore_ascii_case("about:blank"))
+        .filter_map(|(idx, h)| {
+            match_quality_tier(&q, &h.url, &h.title).map(|tier| (tier, idx, h))
+        })
+        .collect();
+    ranked_history.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+
+    let mut history_added = 0usize;
+    for (_, _, h) in ranked_history {
+        let norm = normalize_dedup_url(&h.url);
+        if seen_urls.insert(norm) {
             results.push(OmniboxSuggestion {
-                kind: "tab".into(),
-                title: tab.title.clone(),
-                url: tab.url.clone(),
-                subtitle: "Switch to open tab".into(),
-                tab_id: Some(tab.id.clone()),
+                kind: "history".into(),
+                title: if h.title.is_empty() {
+                    h.url.clone()
+                } else {
+                    h.title.clone()
+                },
+                url: h.url.clone(),
+                subtitle: h.url.clone(),
+                tab_id: None,
             });
-            if results.len() >= 4 {
+            history_added += 1;
+            if history_added >= 6 || results.len() >= 10 {
                 break;
             }
         }
     }
 
+    let mut ranked_bookmarks: Vec<(u8, usize, &Bookmark)> = bookmarks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| {
+            match_quality_tier(&q, &b.url, &b.title).map(|tier| (tier, idx, b))
+        })
+        .collect();
+    ranked_bookmarks.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+
+    for (_, _, b) in ranked_bookmarks {
+        if results.len() >= 12 {
+            break;
+        }
+        let norm = normalize_dedup_url(&b.url);
+        if seen_urls.insert(norm) {
+            results.push(OmniboxSuggestion {
+                kind: "bookmark".into(),
+                title: b.title.clone(),
+                url: b.url.clone(),
+                subtitle: format!("Bookmark - {}", b.folder),
+                tab_id: None,
+            });
+        }
+    }
+
     for (url, title) in INTERNAL_PAGES {
+        if results.len() >= 12 {
+            break;
+        }
         if url.contains(&q) || title.to_ascii_lowercase().contains(&q) {
-            if !results.iter().any(|r| r.url == *url) {
+            let norm = normalize_dedup_url(url);
+            if seen_urls.insert(norm) {
                 results.push(OmniboxSuggestion {
                     kind: "internal".into(),
                     title: (*title).to_string(),
@@ -309,44 +495,6 @@ pub fn build_local_suggestions(
                     tab_id: None,
                 });
             }
-        }
-    }
-
-    for b in bookmarks {
-        if b.title.to_ascii_lowercase().contains(&q) || b.url.to_ascii_lowercase().contains(&q) {
-            if !results.iter().any(|r| r.url == b.url) {
-                results.push(OmniboxSuggestion {
-                    kind: "bookmark".into(),
-                    title: b.title.clone(),
-                    url: b.url.clone(),
-                    subtitle: format!("Bookmark - {}", b.folder),
-                    tab_id: None,
-                });
-            }
-        }
-        if results.len() >= 8 {
-            break;
-        }
-    }
-
-    for h in history {
-        if h.title.to_ascii_lowercase().contains(&q) || h.url.to_ascii_lowercase().contains(&q) {
-            if !results.iter().any(|r| r.url == h.url) {
-                results.push(OmniboxSuggestion {
-                    kind: "history".into(),
-                    title: if h.title.is_empty() {
-                        h.url.clone()
-                    } else {
-                        h.title.clone()
-                    },
-                    url: h.url.clone(),
-                    subtitle: h.url.clone(),
-                    tab_id: None,
-                });
-            }
-        }
-        if results.len() >= 10 {
-            break;
         }
     }
 
@@ -505,45 +653,54 @@ pub fn merge_omnibox_suggestions(
         return merged;
     }
 
-    // For search queries, match Chrome/Opera GX behavior:
+    // Opera GX-style priority for search queries:
     // 1. Primary "Search ..." row
     // 2. At most 1 matching open tab ("Switch to tab")
-    // 3. Live Google/engine predictions in exact remote order (never suppressed by history)
-    // 4. Complementary local bookmarks, internal pages, and history filling up to 10 rows
-    let mut deferred_local = Vec::new();
+    // 3. Up to 4 top local website matches (recently visited history first, then bookmarks/internal)
+    // 4. Live Google/engine search predictions in exact remote order (never suppressed)
+    // 5. Any remaining overflow local matches if total rows < 10
+    let is_dup = |merged: &[OmniboxSuggestion], cand: &OmniboxSuggestion| {
+        let cand_norm = normalize_dedup_url(&cand.url);
+        merged.iter().any(|m| {
+            normalize_dedup_url(&m.url) == cand_norm || m.title.eq_ignore_ascii_case(&cand.title)
+        })
+    };
+
+    let mut overflow_local = Vec::new();
     let mut tabs_added = 0usize;
+    let mut local_sites_added = 0usize;
     for item in rest_local {
-        if item.kind == "tab" && tabs_added < 1 {
-            merged.push(item);
-            tabs_added += 1;
+        if item.kind == "tab" {
+            if tabs_added < 1 && !is_dup(&merged, &item) {
+                merged.push(item);
+                tabs_added += 1;
+            } else {
+                overflow_local.push(item);
+            }
+        } else if local_sites_added < 4 && merged.len() < 10 {
+            if !is_dup(&merged, &item) {
+                merged.push(item);
+                local_sites_added += 1;
+            }
         } else {
-            deferred_local.push(item);
+            overflow_local.push(item);
         }
     }
 
-    let remote_cap = if deferred_local.is_empty() { 8 } else { 7 };
-    let mut remote_added = 0usize;
     for r in remote {
-        if merged.len() >= 10 || remote_added >= remote_cap {
-            break;
-        }
-        if !merged
-            .iter()
-            .any(|m| m.url == r.url || m.title.eq_ignore_ascii_case(&r.title))
-        {
-            merged.push(r);
-            remote_added += 1;
-        }
-    }
-
-    for item in deferred_local {
         if merged.len() >= 10 {
             break;
         }
-        if !merged
-            .iter()
-            .any(|m| m.url == item.url || m.title.eq_ignore_ascii_case(&item.title))
-        {
+        if !is_dup(&merged, &r) {
+            merged.push(r);
+        }
+    }
+
+    for item in overflow_local {
+        if merged.len() >= 10 {
+            break;
+        }
+        if !is_dup(&merged, &item) {
             merged.push(item);
         }
     }

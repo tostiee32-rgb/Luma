@@ -1184,6 +1184,10 @@
         clearDownloadDoneIndicator();
       }
       if (switchedTab && tab.url === 'luma://newtab') {
+        if (activeOverlay === 'omnibox' && document.activeElement === $('omniboxInput')) {
+          if (Api.closeOmniboxPopup) Api.closeOmniboxPopup().catch(() => {});
+          renderOmniboxDropdown();
+        }
         focusAddressBarForNewTab();
       }
     } else {
@@ -1198,6 +1202,11 @@
   function focusAddressBarForNewTab() {
     const omni = $('omniboxInput');
     if (!omni) return;
+    // If the search bar is already focused inside chrome, keep it focused in place with zero blur/re-focus blink.
+    if (document.activeElement === omni && document.hasFocus()) {
+      if (!omni.value) omni.select();
+      return;
+    }
     suppressNextOmniFocusDropdown = true;
     const ensureFocused = (selectAll) => {
       const cur = activeTab();
@@ -1980,6 +1989,14 @@
     $('winMaxBtn').onclick = () => Api.windowToggleMaximize();
     $('winCloseBtn').onclick = () => Api.windowClose();
 
+    for (const ntBtn of [$('brandBtn'), $('newTabBtn'), $('vNewTabBtn'), $('vIncognitoBtn')]) {
+      if (!ntBtn) continue;
+      ntBtn.addEventListener('mousedown', (e) => {
+        if (e.button === 0 && document.activeElement === $('omniboxInput')) {
+          e.preventDefault();
+        }
+      });
+    }
     $('brandBtn').onclick = () => Api.createTab('luma://newtab', false, true, null);
     $('newTabBtn').onclick = () => Api.createTab('luma://newtab', false, true, null);
     $('vNewTabBtn').onclick = () => Api.createTab('luma://newtab', false, true, null);
@@ -2408,7 +2425,11 @@
         if (isSearchInputEl(document.activeElement)) {
           const active = document.activeElement;
           const wrap = searchWrapperFor(active);
-          const insideSearch = (wrap && t && wrap.contains(t)) || (t && t.closest && t.closest('#omniboxDropdown'));
+          const isNewTabTrigger = !!(t && t.closest && t.closest('#newTabBtn, #vNewTabBtn, #vIncognitoBtn, #brandBtn'));
+          const insideSearch =
+            (wrap && t && wrap.contains(t)) ||
+            (t && t.closest && t.closest('#omniboxDropdown')) ||
+            (active.id === 'omniboxInput' && isNewTabTrigger);
           if (!insideSearch) {
             clearPreservedSearchFocus();
             deselectSearchInput(active, true);

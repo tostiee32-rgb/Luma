@@ -184,10 +184,12 @@ pub fn run() {
             let settings = state.settings.read().map(|g| g.clone()).unwrap_or_default();
 
             let saved_bounds = state.storage.load_window_bounds();
+            let theme_bg = browser::theme_webview_bg_color(&settings.theme);
             let win = WindowBuilder::new(app, "main")
                 .title("Luma")
                 .inner_size(1340.0, 860.0)
                 .min_inner_size(760.0, 500.0)
+                .background_color(theme_bg)
                 .decorations(settings.use_system_titlebar)
                 .visible(false)
                 .build()?;
@@ -272,7 +274,8 @@ pub fn run() {
                 .unwrap_or_else(|| PhysicalSize::new(1340, 860));
 
             let _chrome = win.add_child(
-                WebviewBuilder::new("chrome", WebviewUrl::App("index.html".into())),
+                WebviewBuilder::new("chrome", WebviewUrl::App("index.html".into()))
+                    .background_color(theme_bg),
                 PhysicalPosition::new(0i32, 0i32),
                 chrome_size,
             )?;
@@ -330,6 +333,9 @@ pub fn run() {
                             let _ = handle_for_win.emit_to("chrome", "window:focus_changed", false);
                         }
                     } else {
+                        // Dismiss floating context/toolbar menus when the main window regains focus.
+                        menus::close_floating_menu(&handle_for_win, &state_for_win);
+                        browser::close_ublock_popup(&handle_for_win, &state_for_win);
                         // Do NOT call chrome_wv.set_focus() here: on Windows/wry, MoveFocus from
                         // WindowEvent::Focused(true) re-raises Focused(true) in a ~140 Hz loop.
                         let _ = handle_for_win.emit_to("chrome", "window:focus_changed", true);

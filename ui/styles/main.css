@@ -227,8 +227,8 @@ html, body {
   }
 }
 @keyframes stageFadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
+  from { opacity: 0.92; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 @keyframes popReveal {
   from { opacity: 0; transform: translateY(-4px) scale(0.985); }
@@ -249,24 +249,83 @@ html, body {
   color: var(--text-muted);
   cursor: pointer;
   flex: 0 1 190px;
-  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.16s ease, opacity 0.16s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease,
+    flex-basis 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+    min-width 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+    max-width 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+    padding 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.14s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
   border: 1px solid transparent;
   border-bottom: none;
   overflow: hidden;
 }
+.tab-strip .tab-item.tab-entering {
+  flex: 0 0 0px !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  opacity: 0 !important;
+  transform: translateY(3px) scale(0.96);
+  pointer-events: none;
+}
+.tab-strip .tab-item.tab-closing {
+  flex: 0 0 0px !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  opacity: 0 !important;
+  transform: scale(0.94);
+  pointer-events: none;
+  transition:
+    flex-basis 0.13s cubic-bezier(0.4, 0, 0.2, 1),
+    min-width 0.13s cubic-bezier(0.4, 0, 0.2, 1),
+    max-width 0.13s cubic-bezier(0.4, 0, 0.2, 1),
+    padding 0.13s cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 0.1s ease,
+    transform 0.13s cubic-bezier(0.4, 0, 0.2, 1);
+}
 .tab-item.tab-enter {
-  animation: tabOpenSlide 0.14s cubic-bezier(0.2, 0, 0, 1) both;
+  animation: tabOpenSlide 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.vertical-tab-list .tab-item {
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    height 0.16s cubic-bezier(0.22, 1, 0.36, 1),
+    padding 0.16s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.14s ease,
+    transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.vertical-tab-list .tab-item.tab-entering {
+  height: 0 !important;
+  min-height: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  opacity: 0 !important;
+  transform: translateX(-6px);
+  pointer-events: none;
 }
 .vertical-tab-list .tab-item.tab-enter {
-  animation: tabOpenVert 0.13s cubic-bezier(0.2, 0, 0, 1) both;
+  animation: tabOpenVert 0.13s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.tab-item.tab-closing {
-  animation: tabCloseShrink 0.085s cubic-bezier(0.4, 0, 1, 1) forwards;
+.vertical-tab-list .tab-item.tab-closing {
+  height: 0 !important;
+  min-height: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  opacity: 0 !important;
+  transform: translateX(-6px);
   pointer-events: none;
 }
 .internal-page { display: contents; }
 .internal-page > * {
-  animation: stageFadeIn 0.12s ease-out;
+  animation: stageFadeIn 0.11s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .tab-item:hover { background: var(--bg-hover); color: var(--text); }
 .tab-item.active {
@@ -646,7 +705,7 @@ html, body {
   display: none;
 }
 .page-stage.external-active {
-  background: transparent;
+  background: var(--bg);
   overflow: hidden;
 }
 
@@ -1542,10 +1601,14 @@ html, body {
 .icon-btn {
   border-radius: 50%;
   color: var(--text-muted);
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .icon-btn:hover:not(:disabled) {
   color: var(--text);
   background: var(--bg-hover);
+}
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.92);
 }
 .icon-btn.active {
   background: var(--bg-active);

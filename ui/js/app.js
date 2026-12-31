@@ -1,6 +1,31 @@
 (function () {
-  const Api = window.LumaApi;
-  const { esc, fmtSize, fmtTime, hostOf, fileToBase64 } = Api;
+  const RawApi = window.LumaApi;
+  const Api = {
+    ...RawApi,
+    createTab(url, incognito = false, activate = true, groupId = null) {
+      const target = url || 'luma://newtab';
+      if (activate && prewarmInternalStage(target)) {
+        return new Promise((resolve, reject) => {
+          requestAnimationFrame(() => {
+            RawApi.createTab(url, incognito, activate, groupId).then(resolve, reject);
+          });
+        });
+      }
+      return RawApi.createTab(url, incognito, activate, groupId);
+    },
+    activateTab(tabId) {
+      const targetTab = (browserState.tabs || []).find((t) => t.id === tabId);
+      if (targetTab && prewarmInternalStage(targetTab.url)) {
+        return new Promise((resolve, reject) => {
+          requestAnimationFrame(() => {
+            RawApi.activateTab(tabId).then(resolve, reject);
+          });
+        });
+      }
+      return RawApi.activateTab(tabId);
+    },
+  };
+  const { esc, fmtSize, fmtTime, hostOf, fileToBase64 } = RawApi;
   const $ = (id) => document.getElementById(id);
 
   let browserState = {
@@ -643,8 +668,7 @@
         });
       }
       if (prevActiveChanged) {
-        const activeTopEl = $('tabStrip').querySelector('.tab-item.active');
-        if (activeTopEl) activeTopEl.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+        ensureActiveTabVisibleSmooth();
       }
       return;
     }
@@ -652,6 +676,165 @@
     lastTabsStructKey = structKey;
     const groupsById = new Map(groups.map((g) => [g.id, g]));
     const renderedGroupHeaders = new Set();
+
+    const bindSingleTabEl = (el) => {
+      const tid = el.dataset.tabId;
+      el.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || e.target.closest('.tab-close')) return;
+        if (browserState.activeTabId !== tid) Api.activateTab(tid);
+      });
+      el.addEventListener('auxclick', (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          animateCloseTab(tid);
+        }
+      });
+      el.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        openTabContextMenu(tid, e.clientX, e.clientY);
+      });
+      el.addEventListener('dragstart', () => {
+        dragTabId = tid;
+      });
+      el.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        el.classList.add('drag-over');
+      });
+      el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
+      el.addEventListener('drop', (e) => {
+        e.preventDefault();
+        el.classList.remove('drag-over');
+        if (dragTabId && dragTabId !== tid) {
+          const idx = browserState.tabs.findIndex((t) => t.id === tid);
+          if (idx >= 0) Api.reorderTab(dragTabId, idx);
+        }
+        dragTabId = null;
+      });
+      const img = el.querySelector('img.hide-on-err');
+      if (img) img.addEventListener('error', () => { img.style.display = 'none'; });
+      const closeBtn = el.querySelector('.tab-close');
+      if (closeBtn) {
+        closeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          animateCloseTab(closeBtn.dataset.closeTab);
+        });
+      }
+    };
+
+    const createTabEl = (tab, isActive, isNewTab) => {
+      const el = document.createElement('div');
+      el.className = [
+        'tab-item',
+        isActive ? 'active' : '',
+        isNewTab ? 'tab-entering' : '',
+        tab.isPinned ? 'pinned' : '',
+        tab.isSleeping ? 'sleeping' : '',
+        tab.isIncognito ? 'incognito' : '',
+      ].filter(Boolean).join(' ');
+      el.dataset.tabId = tab.id;
+      el.draggable = true;
+      el.setAttribute('role', 'tab');
+      el.setAttribute('aria-selected', String(isActive));
+      el.title = `${tab.title}\n${tab.url}`;
+      const iconSig = tab.isLoading ? 'loading' : `${tab.isIncognito ? 'inc' : ''}:${tab.favicon || tab.url}`;
+      el.innerHTML = `
+        <span class="tab-icon-slot" data-icon-sig="${esc(iconSig)}">${tabIconHtml(tab)}</span>
+        <span class="tab-title">${esc(tab.title || 'New Tab')}</span>
+        ${tab.isSleeping ? `<span class="tab-badge" title="Sleeping tab (0 RAM)">Zzz</span>` : ''}
+        ${tab.isMuted ? `<span class="tab-badge" title="Muted">M</span>` : ''}
+        <button class="tab-close" data-close-tab="${esc(tab.id)}" title="Close Tab">&times;</button>
+      `;
+      bindSingleTabEl(el);
+      return el;
+    };
+
+    // Smooth incremental reconciliation when there are no tab groups (zero innerHTML nuke / scroll jump!)
+    if (hasRenderedTabsOnce && groups.length === 0) {
+      const newTabEls = [];
+      for (const container of [$('tabStrip'), $('verticalTabList')]) {
+        // Remove any stale group pills if last group was just deleted
+        container.querySelectorAll('.tab-group-pill').forEach((p) => p.remove());
+        const existingMap = new Map();
+        container.querySelectorAll('.tab-item').forEach((el) => {
+          existingMap.set(el.dataset.tabId, el);
+        });
+        const wantedIds = new Set(tabs.map((t) => t.id));
+        for (const [id, el] of existingMap.entries()) {
+          if (!wantedIds.has(id)) {
+            el.remove();
+            existingMap.delete(id);
+          }
+        }
+        tabs.forEach((tab, idx) => {
+          const isActive = tab.id === browserState.activeTabId;
+          let el = existingMap.get(tab.id);
+          if (el) {
+            el.classList.toggle('active', isActive);
+            el.classList.toggle('pinned', !!tab.isPinned);
+            el.classList.toggle('sleeping', !!tab.isSleeping);
+            el.classList.toggle('incognito', !!tab.isIncognito);
+            el.classList.remove('tab-closing');
+            el.setAttribute('aria-selected', String(isActive));
+            const wantTitle = `${tab.title}\n${tab.url}`;
+            if (el.title !== wantTitle) el.title = wantTitle;
+            const titleEl = el.querySelector('.tab-title');
+            const nextText = tab.title || 'New Tab';
+            if (titleEl && titleEl.textContent !== nextText) titleEl.textContent = nextText;
+            const iconSlot = el.querySelector('.tab-icon-slot');
+            const iconSig = tab.isLoading ? 'loading' : `${tab.isIncognito ? 'inc' : ''}:${tab.favicon || tab.url}`;
+            if (iconSlot && iconSlot.dataset.iconSig !== iconSig) {
+              iconSlot.dataset.iconSig = iconSig;
+              iconSlot.innerHTML = tabIconHtml(tab);
+              const img = iconSlot.querySelector('img.hide-on-err');
+              if (img) img.addEventListener('error', () => { img.style.display = 'none'; });
+            }
+            // Sync sleeping/muted badges in-place if changed
+            const existingBadges = el.querySelectorAll('.tab-badge');
+            const badgeKey = `${tab.isSleeping ? 'S' : ''}${tab.isMuted ? 'M' : ''}`;
+            if ((el.dataset.badgeKey || '') !== badgeKey) {
+              el.dataset.badgeKey = badgeKey;
+              existingBadges.forEach((b) => b.remove());
+              const closeBtn = el.querySelector('.tab-close');
+              if (tab.isSleeping && closeBtn) {
+                const sp = document.createElement('span');
+                sp.className = 'tab-badge';
+                sp.title = 'Sleeping tab (0 RAM)';
+                sp.textContent = 'Zzz';
+                el.insertBefore(sp, closeBtn);
+              }
+              if (tab.isMuted && closeBtn) {
+                const sp = document.createElement('span');
+                sp.className = 'tab-badge';
+                sp.title = 'Muted';
+                sp.textContent = 'M';
+                el.insertBefore(sp, closeBtn);
+              }
+            }
+          } else {
+            const isNewTab = !knownTabIds.has(tab.id);
+            el = createTabEl(tab, isActive, isNewTab);
+            if (isNewTab) newTabEls.push(el);
+          }
+          const currentAtIdx = container.children[idx];
+          if (currentAtIdx !== el) {
+            container.insertBefore(el, currentAtIdx || null);
+          }
+        });
+      }
+      if (newTabEls.length) {
+        // Force initial collapsed layout so the next frame smoothly expands without jumping
+        newTabEls.forEach((el) => { void el.offsetWidth; });
+        requestAnimationFrame(() => {
+          newTabEls.forEach((el) => el.classList.remove('tab-entering'));
+          if (prevActiveChanged) ensureActiveTabVisibleSmooth();
+        });
+      } else if (prevActiveChanged) {
+        ensureActiveTabVisibleSmooth();
+      }
+      knownTabIds = new Set(tabs.map((t) => t.id));
+      hasRenderedTabsOnce = true;
+      return;
+    }
 
     const buildTabListHtml = () => {
       const chunks = [];
@@ -694,59 +877,17 @@
       return chunks.join('');
     };
 
+    const prevScrollLeft = $('tabStrip').scrollLeft;
     const htmlTop = buildTabListHtml();
     renderedGroupHeaders.clear();
     const htmlVert = buildTabListHtml();
 
     $('tabStrip').innerHTML = htmlTop;
     $('verticalTabList').innerHTML = htmlVert;
+    $('tabStrip').scrollLeft = prevScrollLeft;
 
     const bindTabContainer = (container) => {
-      container.querySelectorAll('.tab-item').forEach((el) => {
-        const tid = el.dataset.tabId;
-        el.addEventListener('mousedown', (e) => {
-          if (e.button !== 0 || e.target.closest('.tab-close')) return;
-          if (browserState.activeTabId !== tid) Api.activateTab(tid);
-        });
-        el.addEventListener('auxclick', (e) => {
-          if (e.button === 1) {
-            e.preventDefault();
-            animateCloseTab(tid);
-          }
-        });
-        el.addEventListener('contextmenu', (e) => {
-          e.preventDefault();
-          openTabContextMenu(tid, e.clientX, e.clientY);
-        });
-        el.addEventListener('dragstart', () => {
-          dragTabId = tid;
-        });
-        el.addEventListener('dragover', (e) => {
-          e.preventDefault();
-          el.classList.add('drag-over');
-        });
-        el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
-        el.addEventListener('drop', (e) => {
-          e.preventDefault();
-          el.classList.remove('drag-over');
-          if (dragTabId && dragTabId !== tid) {
-            const idx = browserState.tabs.findIndex((t) => t.id === tid);
-            if (idx >= 0) Api.reorderTab(dragTabId, idx);
-          }
-          dragTabId = null;
-        });
-      });
-
-      container.querySelectorAll('img.hide-on-err').forEach((img) => {
-        img.addEventListener('error', () => { img.style.display = 'none'; });
-      });
-
-      container.querySelectorAll('.tab-close').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          animateCloseTab(btn.dataset.closeTab);
-        });
-      });
+      container.querySelectorAll('.tab-item').forEach(bindSingleTabEl);
 
       container.querySelectorAll('.tab-group-pill').forEach((pill) => {
         const gid = pill.dataset.groupId;
@@ -791,19 +932,44 @@
     bindTabContainer($('verticalTabList'));
 
     if (prevActiveChanged) {
-      const activeTopEl = $('tabStrip').querySelector('.tab-item.active');
-      if (activeTopEl) activeTopEl.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+      ensureActiveTabVisibleSmooth();
     }
 
     knownTabIds = new Set(tabs.map((t) => t.id));
     hasRenderedTabsOnce = true;
   }
 
+  function ensureActiveTabVisibleSmooth() {
+    const strip = $('tabStrip');
+    if (!strip) return;
+    const activeTopEl = strip.querySelector('.tab-item.active');
+    if (!activeTopEl) return;
+    const sRect = strip.getBoundingClientRect();
+    const tRect = activeTopEl.getBoundingClientRect();
+    if (tRect.left < sRect.left + 2 || tRect.right > sRect.right - 2) {
+      activeTopEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  function prewarmInternalStage(route) {
+    if (!isInternalUrl(route)) return false;
+    const stage = $('pageStage');
+    if (!stage || !stage.classList.contains('external-active')) return false;
+    stage.classList.remove('external-active');
+    stage.classList.toggle('ntp-active', route === 'luma://newtab');
+    const preKey = `prewarm::${route}`;
+    if (lastRenderedInternalKey !== preKey) {
+      lastRenderedInternalKey = preKey;
+      window.LumaPages.renderInternalPage(stage, route, pageCtx());
+    }
+    return true;
+  }
+
   function animateCloseTab(tid) {
     const els = document.querySelectorAll(`.tab-item[data-tab-id="${CSS.escape(tid)}"]`);
     if (els.length) {
       els.forEach((el) => el.classList.add('tab-closing'));
-      setTimeout(() => Api.closeTab(tid), 70);
+      setTimeout(() => Api.closeTab(tid), 125);
     } else {
       Api.closeTab(tid);
     }
@@ -1006,7 +1172,11 @@
       stage.classList.remove('external-active');
       stage.classList.toggle('ntp-active', tab.url === 'luma://newtab');
       const key = `${tab.id}::${tab.url}`;
-      if (lastRenderedInternalKey !== key) {
+      const alreadyPrewarmed = lastRenderedInternalKey === `prewarm::${tab.url}`;
+      const bothNewTab = tab.url === 'luma://newtab' && lastRenderedInternalKey.endsWith('::luma://newtab') && stage.firstElementChild;
+      if (alreadyPrewarmed || bothNewTab) {
+        lastRenderedInternalKey = key;
+      } else if (lastRenderedInternalKey !== key) {
         lastRenderedInternalKey = key;
         window.LumaPages.renderInternalPage(stage, tab.url, pageCtx());
       }

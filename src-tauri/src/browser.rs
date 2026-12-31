@@ -39,6 +39,18 @@ pub fn generate_bridge_token() -> String {
     out
 }
 
+/// Matches Luma's CSS `--bg` surface color for each theme so newly created
+/// native windows and WebView2 surfaces never flash raw black or white before first paint.
+pub fn theme_webview_bg_color(theme: &str) -> tauri::window::Color {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "light" => tauri::window::Color(0xf6, 0xf6, 0xf8, 255),
+        "midnight" => tauri::window::Color(0x08, 0x08, 0x0a, 255),
+        "nord" => tauri::window::Color(0x24, 0x29, 0x33, 255),
+        "slate" => tauri::window::Color(0x0f, 0x14, 0x1c, 255),
+        _ => tauri::window::Color(0x11, 0x11, 0x13, 255),
+    }
+}
+
 /// Unconditional navigation & popup safety allowlist for external webview tabs.
 /// Prevents external websites from navigating or opening popups to Tauri internal
 /// origins, local `file://` paths, `javascript:`, `data:`, or OS exploit protocol
@@ -1268,6 +1280,8 @@ fn apply_webview_rect_cached(
         }
     }
     if visible {
+        let _ = wv.set_position(PhysicalPosition::new(x, y));
+        let _ = wv.set_size(PhysicalSize::new(w, h));
         let show_ok = wv.show().is_ok();
         if !show_ok {
             if let Ok(mut cache) = state.last_layout_rects.write() {
@@ -1281,8 +1295,6 @@ fn apply_webview_rect_cached(
             });
             return;
         }
-        let _ = wv.set_position(PhysicalPosition::new(x, y));
-        let _ = wv.set_size(PhysicalSize::new(w, h));
         ensure_tab_webview_visible_on_top(app, state, tab_id, wv);
     } else {
         let _ = wv.hide();
@@ -1372,6 +1384,8 @@ pub fn sync_layout(app: &AppHandle, state: &Arc<AppState>) {
         rect
     };
 
+    let mut to_show: Vec<(String, String, tauri::Webview)> = Vec::new();
+    let mut to_hide: Vec<(String, String, tauri::Webview)> = Vec::new();
     for tid in live {
         let Some(label) = current_webview_label_for_tab(state, &tid) else {
             if let Ok(mut live_w) = state.live_webviews.write() {
@@ -1392,7 +1406,19 @@ pub fn sync_layout(app: &AppHandle, state: &Arc<AppState>) {
                 .map(|t| !omnibox::is_internal_url(&t.url) && !t.is_sleeping)
                 .unwrap_or(false);
 
-        apply_webview_rect_cached(app, state, &tid, &label, &wv, x, y, w, h, should_show);
+        if should_show {
+            to_show.push((tid, label, wv));
+        } else {
+            to_hide.push((tid, label, wv));
+        }
+    }
+    // Always show and raise the active tab WebView BEFORE hiding the previously active one
+    // so tab switches never expose a raw black frame in between.
+    for (tid, label, wv) in to_show {
+        apply_webview_rect_cached(app, state, &tid, &label, &wv, x, y, w, h, true);
+    }
+    for (tid, label, wv) in to_hide {
+        apply_webview_rect_cached(app, state, &tid, &label, &wv, x, y, w, h, false);
     }
 
     sync_gemini_sheet(app, state);
@@ -1791,11 +1817,14 @@ pub fn create_tab(
         ensure_tab_webview(app, state, &tab_id, &resolved, incognito, host_zoom)?;
     }
 
-    sync_layout(app, state);
     if activate && is_internal {
+        state.emit_state_and_persist(app);
+        sync_layout(app, state);
         focus_chrome_webview(app);
+    } else {
+        sync_layout(app, state);
+        state.emit_state_and_persist(app);
     }
-    state.emit_state_and_persist(app);
     Ok(tab)
 }
 
@@ -1844,6 +1873,7 @@ pub fn ensure_tab_webview(
     let bridge_script = build_page_bridge_init_script(&bridge_token);
 
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed))
+        .background_color(theme_webview_bg_color(&settings.theme))
         .incognito(incognito)
         .disable_drag_drop_handler()
         .initialization_script(&bridge_script);
@@ -6097,6 +6127,60 @@ extern "system" {
     fn SetWindowLongPtrW(hwnd: *mut std::ffi::c_void, index: i32, new_long: isize) -> isize;
     fn GetForegroundWindow() -> *mut std::ffi::c_void;
     fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, process_id: *mut u32) -> u32;
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+    fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut WinRect) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(target_os = "windows")]
+fn is_left_mouse_down() -> bool {
+    const VK_LBUTTON: i32 = 0x01;
+    unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_left_mouse_down() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn is_cursor_inside_popup(win: &tauri::WebviewWindow) -> bool {
+    let Ok(hwnd) = win.hwnd() else {
+        return false;
+    };
+    unsafe {
+        let raw_hwnd: *mut std::ffi::c_void = std::mem::transmute_copy(&hwnd);
+        if raw_hwnd.is_null() {
+            return false;
+        }
+        let mut pt = WinPoint { x: 0, y: 0 };
+        let mut rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetCursorPos(&mut pt) == 0 || GetWindowRect(raw_hwnd, &mut rc) == 0 {
+            return false;
+        }
+        pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_cursor_inside_popup(_win: &tauri::WebviewWindow) -> bool {
+    true
 }
 
 /// Sets Luma's `main` window as the Win32 owner of `popup` and ensures `WS_EX_TOPMOST` is cleared.
@@ -6263,16 +6347,25 @@ pub(crate) fn spawn_popup_foreground_guard(app: AppHandle, state: Arc<AppState>)
         return;
     }
     tauri::async_runtime::spawn(async move {
+        let mut prev_lbutton = is_left_mouse_down();
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
-            let any_visible = ["luma-menu", "luma-omnibox", "ext-popup"].iter().any(|lbl| {
-                app.get_webview_window(lbl)
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false)
-            });
-            if !any_visible {
+            let menu_vis = app
+                .get_webview_window("luma-menu")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let ext_vis = app
+                .get_webview_window("ext-popup")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let omni_vis = app
+                .get_webview_window("luma-omnibox")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if !menu_vis && !ext_vis && !omni_vis {
                 break;
             }
+            let poll_ms = if menu_vis || ext_vis { 30 } else { 140 };
+            tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
             if !is_luma_foreground(&app) {
                 close_omnibox_popup(&app);
                 crate::menus::close_floating_menu(&app, &state);
@@ -6280,6 +6373,20 @@ pub(crate) fn spawn_popup_foreground_guard(app: AppHandle, state: Arc<AppState>)
                 let _ = app.emit_to("chrome", "window:focus_changed", false);
                 break;
             }
+            let cur_lbutton = is_left_mouse_down();
+            if cur_lbutton && !prev_lbutton {
+                if let Some(mw) = app.get_webview_window("luma-menu") {
+                    if mw.is_visible().unwrap_or(false) && !is_cursor_inside_popup(&mw) {
+                        crate::menus::close_floating_menu(&app, &state);
+                    }
+                }
+                if let Some(ew) = app.get_webview_window("ext-popup") {
+                    if ew.is_visible().unwrap_or(false) && !is_cursor_inside_popup(&ew) {
+                        close_ublock_popup(&app, &state);
+                    }
+                }
+            }
+            prev_lbutton = cur_lbutton;
         }
         POPUP_FG_GUARD_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
     });
